@@ -31,4 +31,4 @@ class ConflictError(DomainError):
 
 class ExternalServiceError(DomainError):
     def __init__(self, message: str, *, details: dict[str, Any] | None = None):
-        super().__init__(message=message, status_code=502, code="external_service_error", details=details or {})
+        super().__init__(message=message, status_code=503, code="external_service_error", details=details or {})

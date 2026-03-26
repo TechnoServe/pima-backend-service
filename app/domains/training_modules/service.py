@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.rbac import is_admin
 from app.core.pagination import compute_pages
 from app.shared.api_errors import ConflictError, NotFoundError, ValidationError
+from app.domains.households.service import HouseholdSamplingService
 
 from .repository import TrainingModulesRepository
 from .schemas import CreateTrainingModuleRequest
@@ -104,6 +105,7 @@ class TrainingModulesService:
         }
 
     async def create_training_module(self, *, payload: CreateTrainingModuleRequest, current_user: dict) -> dict:
+        # 1. Validate project exists
         project = await self.repo.get_project(payload.project_id)
         if not project:
             raise NotFoundError("Project not found")
@@ -124,9 +126,12 @@ class TrainingModulesService:
 
             payload_data = payload.model_dump()
             payload_data["current_previous"] = normalized_current_previous
+            # 2. Create the training module
             module_data = self.repo.build_module_create_data(payload_data, user_id)
             created_module = await self.repo.create_module(module_data)
-
+            
+            
+            # 3. Create training sessions for all farmer groups in the project
             groups = await self.repo.list_project_farmer_groups(payload.project_id)
             group_ids = [g["id"] for g in groups]
             existing_group_ids = await self.repo.existing_session_farmer_group_ids(created_module["id"], group_ids)
@@ -139,7 +144,7 @@ class TrainingModulesService:
                     self.repo.build_training_session_create_data(
                         module_id=created_module["id"],
                         farmer_group_id=group["id"],
-                        trainer_id=group.get("responsible_staff_id"),
+                        # trainer_id=group.get("responsible_staff_id"),
                         current_user_id=user_id,
                     )
                 )
@@ -148,6 +153,22 @@ class TrainingModulesService:
                 module_id=created_module["id"],
                 sessions_payload=sessions_payload,
             )
+
+            if bool(created_module.get("sample_fv_aa_households")):
+                await self.repo.update_sample_fv_aa_households_status(
+                    module_id=created_module["id"],
+                    status="Pending",
+                    current_user_id=user_id,
+                )
+                await HouseholdSamplingService(self.db).sample_households_for_project(
+                    project_id=created_module["project_id"],
+                    current_user_id=user_id,
+                )
+                await self.repo.update_sample_fv_aa_households_status(
+                    module_id=created_module["id"],
+                    status="Complete",
+                    current_user_id=user_id,
+                )
 
         return {
             "module": self._module_response_item(created_module),

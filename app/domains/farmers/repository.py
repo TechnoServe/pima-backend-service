@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Optional, Tuple, List, Dict
 import uuid
+from uuid import UUID
 
 from sqlalchemy import select, func, or_, desc, asc, update, insert, literal, case
 from sqlalchemy.ext.asyncio import AsyncSession

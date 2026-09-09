@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Dict, List
@@ -78,6 +79,19 @@ def build_farmer_composite(ffg_id: str, hh_number: int, farmer_number: int) -> s
 def build_tns_id(ffg_id: str, hh_number: int, farmer_number: int) -> str:
     # farmer: primary in household 1 -> GGG22011, secondary -> GGG22012
     return f"{ffg_id}{pad2(hh_number)}{farmer_number}"
+
+
+def format_consent_provided(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    normalized = str(value).strip().lower()
+    if normalized in {"true", "t", "1", "yes", "y"}:
+        return "Yes"
+    if normalized in {"false", "f", "0", "no", "n"}:
+        return "No"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -219,9 +233,11 @@ class FarmersService:
 
         hide_coffee_plots = location_name in {"zimbabwe", "ethiopia"}
         use_farm_size_alias = location_name == "ethiopia"
-        print("we re getting here")
         modules = await self.repo.export_training_modules(project_id)
-        base_rows = await self.repo.export_farmers_base_rows(project_id)
+        base_rows = await self.repo.export_farmers_base_rows(
+            project_id,
+            include_zimbabwe_farm_visit_data=is_zimbabwe,
+        )
 
         base_headers = [
             "num",
@@ -232,6 +248,15 @@ class FarmersService:
             "gender",
             "age",
             "number_of_trees",
+            *(
+                [
+                    "fv_coffee_tree_numbers",
+                    "date_of_latest_farm_visit",
+                    "reason_for_change_in_number_of_trees",
+                ]
+                if is_zimbabwe
+                else []
+            ),
            # "number_of_coffee_plots",
             "farm_size",
             "phone_number",
@@ -248,6 +273,7 @@ class FarmersService:
             "farmer_number",
             "ffg_id",
             "training_group",
+            "consent_provided",
             "status",
             "farmer_status",
             "farmer_trainer",
@@ -290,6 +316,17 @@ class FarmersService:
                 r.get("gender") or "",
                 r.get("age") if r.get("age") is not None else "",
                 r.get("number_of_trees") if r.get("number_of_trees") is not None else None,
+                *(
+                    [
+                        r.get("fv_coffee_tree_numbers")
+                        if r.get("fv_coffee_tree_numbers") is not None
+                        else None,
+                        r.get("date_of_latest_farm_visit") or "",
+                        r.get("reason_for_change_in_number_of_trees") or "",
+                    ]
+                    if is_zimbabwe
+                    else []
+                ),
                 # r.get("number_of_coffee_plots") if r.get("number_of_coffee_plots") is not None else None,
                 r.get("farm_size") if r.get("farm_size") is not None else None,
                 r.get("phone_number") if r.get("phone_number") is not None else "",
@@ -306,6 +343,7 @@ class FarmersService:
                 r.get("farmer_number") if r.get("farmer_number") is not None else "",
                 r.get("ffg_id") or "",
                 r.get("training_group") or "",
+                format_consent_provided(r.get("consent_provided")),
                 r.get("status") or "",
                 r.get("farmer_status") or "",
                 r.get("farmer_trainer") or "",
@@ -782,7 +820,14 @@ class FarmersService:
             run.completed_at = datetime.utcnow()
             await self.db.commit()
         except Exception as exc:
-            await self._fail_run(run, message=str(exc))
+            # A failed statement leaves the session transaction unusable.  Roll
+            # it back, then reload the run before marking it terminal; without
+            # this, the status update can fail too and the worker will pick the
+            # same "processing" run again on every cron tick.
+            await self.db.rollback()
+            failed_run = await self.repo.get_upload_run(upload_run_id)
+            if failed_run:
+                await self._fail_run(failed_run, message=str(exc))
 
     async def _prefetch_group_ids_for_ffg_ids(self, *, project_id: UUID, ffg_ids: list[str], out_map: dict[str, UUID]) -> None:
         FarmerGroup = T("farmer_groups")
@@ -878,11 +923,22 @@ class FarmersService:
         if not target_group_id:
             raise ValidationError(f"Unknown ffg_id: {ffg_id}")
 
-        # Find household by (group, number)
-        household_id = await self.repo.find_household_by_group_number(
-            farmer_group_id=target_group_id,
-            household_number=hh_number,
+        # The household TNS ID, rather than the mutable group/number pair, is
+        # the upload key.  This makes every row for the household update the
+        # same record and prevents an old record being selected after an ID
+        # change.
+        household_tns_id = build_household_tns_id(ffg_id, hh_number)
+        household_id = await self.repo.find_household_by_tns_id(
+            project_id=run.project_id,
+            tns_id=household_tns_id,
         )
+
+        # If this farmer's household TNS ID has changed, retain and update its
+        # existing household record.  The next member's row will find that
+        # same record using the newly written TNS ID, so a rename never leaves
+        # behind a duplicate household.
+        if not household_id:
+            household_id = await self.repo.find_household_for_farmer(farmer_id=farmer_id)
 
         if not household_id:
             # Create household + set created_by_id/last_updated_by_id to logged-in user (run.uploaded_by_id)
@@ -1144,19 +1200,31 @@ class FarmersService:
         values: dict = {}
 
         number_of_trees = self._cell(row, header_idx, "number_of_trees")
-        if number_of_trees not in (None, "") and "number_of_trees" in household.c:
-            if self._is_explicit_null_value(number_of_trees):
+        if "number_of_trees" in header_idx and "number_of_trees" in household.c:
+            if number_of_trees in (None, "") or self._is_explicit_null_value(number_of_trees):
                 values["number_of_trees"] = None
             else:
                 values["number_of_trees"] = int(number_of_trees)
 
         coffee_plots = self._cell(row, header_idx, "number_of_coffee_plots")
-        if coffee_plots not in (None, "") and "number_of_coffee_plots" in household.c:
-            values["number_of_coffee_plots"] = None if self._is_explicit_null_value(coffee_plots) else coffee_plots
+        if "number_of_coffee_plots" in header_idx and "number_of_coffee_plots" in household.c:
+            values["number_of_coffee_plots"] = (
+                None
+                if coffee_plots in (None, "") or self._is_explicit_null_value(coffee_plots)
+                else int(coffee_plots)
+            )
 
         farm_size = self._cell(row, header_idx, "farm_size")
-        if farm_size not in (None, "") and "farm_size" in household.c:
-            values["farm_size"] = None if self._is_explicit_null_value(farm_size) else farm_size
+        if "farm_size" in header_idx and "farm_size" in household.c:
+            if farm_size in (None, "") or self._is_explicit_null_value(farm_size):
+                values["farm_size"] = None
+            else:
+                try:
+                    # Preserve the spreadsheet's numeric value exactly rather
+                    # than relying on database-specific float coercion.
+                    values["farm_size"] = Decimal(str(farm_size))
+                except (InvalidOperation, ValueError) as exc:
+                    raise ValidationError("farm_size must be a number") from exc
 
         if values and "updated_at" in household.c:
             values["updated_at"] = datetime.utcnow()
@@ -1185,9 +1253,9 @@ class FarmersService:
         run.status = "failed"
         run.completed_at = datetime.utcnow()
         run.progress = 100
+        run.remaining_count = 0
         if failed_rows is not None:
             run.failed_count = failed_rows
-            run.remaining_count = 0
             run.total_rows = max(run.total_rows, failed_rows)
         run.meta = {**(run.meta or {}), "error": message}
         await self.db.commit()
@@ -1210,6 +1278,8 @@ class FarmersService:
         if not error_url and run.error_gcs_object_name:
             error_url = f"{settings.api_prefix}/farmers/uploads/{run.id}/error-report"
 
+        uploaded_by_name = await self.repo.upload_uploader_name(uploaded_by_id=run.uploaded_by_id)
+
         return UploadJob(
             id=run.id,
             project_id=run.project_id,
@@ -1221,7 +1291,7 @@ class FarmersService:
             failed_count=run.failed_count,
             remaining_count=run.remaining_count,
             uploaded_by_id=run.uploaded_by_id,
-            uploaded_by_name=None,
+            uploaded_by_name=uploaded_by_name,
             uploaded_at=run.uploaded_at,
             completed_at=run.completed_at,
             can_retry=is_latest and (run.status == "failed" or has_child),

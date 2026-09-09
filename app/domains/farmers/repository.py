@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import alias
 
 from app.db.reflection import get_table
+from app.domains.farm_visits.repository import FarmVisitsRepository
 from app.domains.farmers.models import UploadRun, UploadRowError
 
 
@@ -232,39 +233,42 @@ class FarmersRepository:
         return (await self.db.execute(q)).mappings().all()
 
     # ---------------- Export: base rows mirroring your CSV ----------------
-    async def export_farmers_base_rows(self, project_id: UUID) -> List[dict]:
+    async def export_farmers_base_rows(
+        self,
+        project_id: UUID,
+        *,
+        include_zimbabwe_farm_visit_data: bool = False,
+    ) -> List[dict]:
         Farmer = T("farmers")
         FarmerGroup = T("farmer_groups")
         Household = T("households")
         Location = T("locations")
         Projects = T("projects")
         Users = T("users")
-        FarmVisits = T("farm_visits")
 
         # Define aliases for user tables
         FT = alias(Users, name="ft_user")
         BA = alias(Users, name="ba_user")
-        LatestFarmVisit = alias(FarmVisits, name="latest_farm_visit")
-
-        # Subquery to get the latest farm visit for each household
-        latest_visit_sq = (
-            select(
-                FarmVisits.c.visited_household_id.label("visited_household_id"),
-                FarmVisits.c.id.label("latest_visit_id"),
-                func.row_number()
-                .over(
-                    partition_by=FarmVisits.c.visited_household_id,
-                    order_by=[
-                        FarmVisits.c.date_visited.desc().nullslast(),
-                        FarmVisits.c.updated_at.desc().nullslast(),
-                        FarmVisits.c.created_at.desc().nullslast(),
-                        FarmVisits.c.id.desc(),
-                    ],
-                )
-                .label("visit_rank"),
+        LatestFarmVisit = alias(T("farm_visits"), name="latest_farm_visit")
+        answer_columns = {
+            "primary_farmer_consent": ("consent-primary_farmer_consent", "answer_boolean"),
+            "secondary_farmer_consent": ("consent-secondary_farmer_consent", "answer_boolean"),
+        }
+        if include_zimbabwe_farm_visit_data:
+            answer_columns.update(
+                {
+                    "fv_coffee_tree_numbers": ("updated_number_of_trees", "answer_numeric"),
+                    "reason_for_change_in_number_of_trees": (
+                        "number_of_trees_confirmation-ask_what_happened_to_most_of_the_trees",
+                        "answer_text",
+                    ),
+                }
             )
-            .where(FarmVisits.c.is_deleted.is_(False))
-            .subquery()
+        latest_visit_sq, visit_answers_sq = FarmVisitsRepository(
+            self.db
+        ).latest_visit_and_answers_subqueries(
+            project_id=project_id,
+            answer_columns=answer_columns,
         )
 
         q = (
@@ -295,6 +299,26 @@ class FarmersRepository:
                 ).label("farmer_number"),
                 FarmerGroup.c.tns_id.label("ffg_id"),
                 FarmerGroup.c.ffg_name.label("training_group"),
+                case(
+                    (Farmer.c.is_primary_household_member.is_(True), visit_answers_sq.c.primary_farmer_consent),
+                    (Farmer.c.is_primary_household_member.is_(False), visit_answers_sq.c.secondary_farmer_consent),
+                    else_=literal(None),
+                ).label("consent_provided"),
+                (
+                    visit_answers_sq.c.fv_coffee_tree_numbers
+                    if include_zimbabwe_farm_visit_data
+                    else literal(None)
+                ).label("fv_coffee_tree_numbers"),
+                (
+                    LatestFarmVisit.c.date_visited
+                    if include_zimbabwe_farm_visit_data
+                    else literal(None)
+                ).label("date_of_latest_farm_visit"),
+                (
+                    visit_answers_sq.c.reason_for_change_in_number_of_trees
+                    if include_zimbabwe_farm_visit_data
+                    else literal(None)
+                ).label("reason_for_change_in_number_of_trees"),
                 Farmer.c.status.label("status"),
                 Farmer.c.farmer_status.label("farmer_status"),
                 FT.c.id.label("farmer_trainer_id"),
@@ -320,6 +344,7 @@ class FarmersRepository:
                 LatestFarmVisit,
                 LatestFarmVisit.c.id == latest_visit_sq.c.latest_visit_id,
             )
+            .outerjoin(visit_answers_sq, visit_answers_sq.c.farm_visit_id == LatestFarmVisit.c.id)
             .outerjoin(Location, FarmerGroup.c.location_id == Location.c.id)
             .outerjoin(FT, FarmerGroup.c.responsible_staff_id == FT.c.id)
             .outerjoin(BA, FT.c.manager_id == BA.c.id)
@@ -520,6 +545,36 @@ class FarmersRepository:
         )
         return (await self.db.execute(q)).scalar_one_or_none()
 
+    async def find_household_by_tns_id(self, *, project_id: UUID, tns_id: str) -> UUID | None:
+        """Return the household identified by its computed TNS ID.
+
+        Household numbers are only meaningful within an FFG and can change when
+        a household is moved.  The computed household TNS ID is the upload
+        identity, so constrain it to the project through its farmer group.
+        """
+        Household = T("households")
+        FarmerGroup = T("farmer_groups")
+        if "tns_id" not in Household.c:
+            return None
+        q = (
+            select(Household.c.id)
+            .select_from(Household)
+            .join(FarmerGroup, Household.c.farmer_group_id == FarmerGroup.c.id)
+            .where(FarmerGroup.c.project_id == project_id, Household.c.tns_id == tns_id)
+            .limit(1)
+        )
+        return (await self.db.execute(q)).scalar_one_or_none()
+
+    async def find_household_for_farmer(self, *, farmer_id: UUID) -> UUID | None:
+        Farmer = T("farmers")
+        if "household_id" not in Farmer.c:
+            return None
+        return (
+            await self.db.execute(
+                select(Farmer.c.household_id).where(Farmer.c.id == farmer_id).limit(1)
+            )
+        ).scalar_one_or_none()
+
     
     async def create_household(self, values: dict):
         Household = T("households")
@@ -593,6 +648,21 @@ class FarmersRepository:
     async def update_household(self, *, household_id: UUID, values: dict) -> None:
         Household = T("households")
         await self.db.execute(update(Household).where(Household.c.id == household_id).values(**values))
+
+    async def upload_uploader_name(self, *, uploaded_by_id: UUID | None) -> str | None:
+        if not uploaded_by_id:
+            return None
+
+        Users = T("users")
+        first = next((Users.c[c] for c in ("first_name", "firstname", "given_name") if c in Users.c), None)
+        last = next((Users.c[c] for c in ("last_name", "lastname", "family_name", "surname") if c in Users.c), None)
+        if first is None and last is None:
+            return None
+
+        name = func.trim(func.concat_ws(" ", first, last))
+        return (
+            await self.db.execute(select(name).where(Users.c.id == uploaded_by_id).limit(1))
+        ).scalar_one_or_none()
 
     # ---------------- CommCare flagging ----------------
     async def flag_farmers_send_to_commcare(self, *, project_id: UUID) -> int:

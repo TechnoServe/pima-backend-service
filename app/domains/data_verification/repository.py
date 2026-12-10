@@ -4,7 +4,7 @@ from datetime import date
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import and_, case, func, literal, or_, select, update
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import alias
 
@@ -61,6 +61,23 @@ class DataVerificationRepository:
         image_url_col = maybe_col(images, "image_url")
         image_verdict_col = maybe_col(images, "verdict")
         image_object_name_col = maybe_col(images, "gcs_object_name", "object_name")
+        
+        farmer_groups = T("farmer_groups")
+        attendances = T("attendances")
+        farmers = T("farmers")
+        gender = func.lower(cast(col(farmers, "gender", "sex"), String))
+
+        def attendee_count(*conditions):
+            present = func.lower(cast(attendances.c.status, String)) == "present"
+            stmt = (
+                select(func.sum(case((and_(present, *conditions), 1), else_=0)))
+                .select_from(attendances.join(farmers, attendances.c.farmer_id == farmers.c.id))
+                .where(attendances.c.training_session_id == training_sessions.c.id)
+                .correlate(training_sessions)
+            )
+            if "is_deleted" in attendances.c:
+                stmt = stmt.where(attendances.c.is_deleted.is_not(True))
+            return stmt.scalar_subquery()
 
         query = (
             select(
@@ -83,9 +100,10 @@ class DataVerificationRepository:
                 maybe_col(training_sessions, "review_status").label("review_status")
                 if maybe_col(training_sessions, "review_status") is not None
                 else literal("not_reviewed").label("review_status"),
-                maybe_col(training_sessions, "total_attendees_session_1").label("total_attendance"),
-                maybe_col(training_sessions, "male_attendees_session_1").label("male_attendance"),
-                maybe_col(training_sessions, "female_attendees_session_1").label("female_attendance"),
+                func.coalesce(training_sessions.c.total_attendees_session_1, attendee_count()).label("total_attendance"),
+                func.coalesce(training_sessions.c.male_attendees_session_1, attendee_count(gender.in_(["m", "male"]))).label("male_attendance"),
+                func.coalesce(training_sessions.c.female_attendees_session_1, attendee_count(gender.in_(["f", "female"]))).label("female_attendance"),
+                farmer_groups.c.ffg_name.label("farmer_group_name"),
                 images.c.id.label("image_id"),
                 image_url_col.label("image_url"),
                 image_verdict_col.label("image_verdict"),
@@ -93,6 +111,7 @@ class DataVerificationRepository:
             )
             .select_from(training_sessions)
             .join(training_modules, training_sessions.c.module_id == training_modules.c.id)
+            .outerjoin(farmer_groups, training_sessions.c.farmer_group_id == farmer_groups.c.id)
             .outerjoin(images, images.c.image_reference_id == training_sessions.c.id)
         )
 
@@ -105,8 +124,6 @@ class DataVerificationRepository:
         elif "project_id" in training_modules.c:
             query = query.where(training_modules.c.project_id == project_id)
         else:
-            farmer_groups = T("farmer_groups")
-            query = query.join(farmer_groups, training_sessions.c.farmer_group_id == farmer_groups.c.id)
             query = query.where(farmer_groups.c.project_id == project_id)
 
         is_deleted_col = maybe_col(training_sessions, "is_deleted")

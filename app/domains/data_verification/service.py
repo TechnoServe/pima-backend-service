@@ -113,6 +113,7 @@ class DataVerificationService:
             total_attendance=row.get("total_attendance"),
             male_attendance=row.get("male_attendance"),
             female_attendance=row.get("female_attendance"),
+            farmer_group_name=row.get("farmer_group_name"),
             image=self._build_image_response(row),
         )
 
@@ -429,6 +430,7 @@ class DataVerificationService:
         ws.append(
             [
                 "Module",
+                "Farmer Group",
                 "Trainer",
                 "Training date",
                 "Total attendance",
@@ -448,6 +450,7 @@ class DataVerificationService:
             ws.append(
                 [
                     row.get("module_name") or "",
+                    row.get("farmer_group_name") or "",
                     row.get("trainer_name") or "",
                     training_date.isoformat() if isinstance(training_date, date) else "",
                     row.get("total_attendance"),

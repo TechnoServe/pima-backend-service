@@ -31,6 +31,7 @@ class TrainingSessionVerificationItem(BaseModel):
     male_attendance: Optional[int] = None
     female_attendance: Optional[int] = None
     image: Optional[DataVerificationImage] = None
+    farmer_group_name: Optional[str] = None
 
 
 class PaginatedTrainingSessionVerificationResponse(BaseModel):

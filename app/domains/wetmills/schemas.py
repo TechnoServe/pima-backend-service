@@ -30,6 +30,7 @@ class WetmillListItem(BaseModel):
     country: Optional[str] = None
     manager_name: Optional[str] = None
     manager_role: Optional[str] = None
+    office_gps: Optional[str] = None
     registration_date: Optional[date] = None
     ownership_type: Optional[str] = None
     created_at: Optional[datetime] = None

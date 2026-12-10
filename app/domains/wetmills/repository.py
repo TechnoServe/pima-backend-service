@@ -70,6 +70,7 @@ class WetmillsRepository:
         )
 
         ownership_exists = "ownership_type" in self.wetmills.c
+        office_gps_exists = "office_gps" in self.wetmills.c
 
         cols = [
             self.wetmills.c.id,
@@ -86,6 +87,9 @@ class WetmillsRepository:
             self.wetmills.c.created_at,
             self.wetmills.c.updated_at,
         ]
+        
+        if office_gps_exists:
+            cols.append(func.ST_AsText(self.wetmills.c.office_gps).label("office_gps"))
 
         if ownership_exists:
             cols.append(self.wetmills.c.ownership_type.label("ownership_type"))
@@ -122,6 +126,30 @@ class WetmillsRepository:
         )
 
         ownership_exists = "ownership_type" in self.wetmills.c
+        office_gps_exists = "office_gps" in self.wetmills.c
+        visit_geo_exists = "geo_location" in self.wetmill_visits.c
+        
+        # Correlated subquery for the latest visit's GPS coordinates
+        latest_visit_gps_subq = None
+        if visit_geo_exists:
+            order_cols = [self.wetmill_visits.c.visit_date.desc().nulls_last()]
+            if "created_at" in self.wetmill_visits.c:
+                order_cols.append(self.wetmill_visits.c.created_at.desc())
+
+            latest_visit_gps_subq = (
+                select(func.ST_AsText(self.wetmill_visits.c.geo_location))
+                .where(
+                    and_(
+                        self.wetmill_visits.c.wetmill_id == self.wetmills.c.id,
+                        self.wetmill_visits.c.is_deleted.is_(False),
+                        self.wetmill_visits.c.geo_location.is_not(None),
+                    )
+                )
+                .order_by(*order_cols)
+                .limit(1)
+                .correlate(self.wetmills)
+                .scalar_subquery()
+            )
 
         cols = [
             self.wetmills.c.id,
@@ -137,6 +165,12 @@ class WetmillsRepository:
             self.wetmills.c.created_at,
             self.wetmills.c.updated_at,
         ]
+        
+        if office_gps_exists:
+            cols.append(func.ST_AsText(self.wetmills.c.office_gps).label("office_gps"))
+            
+        if latest_visit_gps_subq is not None:
+            cols.append(latest_visit_gps_subq.label("geo_location"))
 
         if ownership_exists:
             cols.append(self.wetmills.c.ownership_type.label("ownership_type"))

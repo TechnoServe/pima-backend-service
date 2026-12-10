@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+from typing import Any
 
 from openpyxl import Workbook
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,30 @@ class WetmillsService:
 
     def __init__(self, db: AsyncSession):
         self.repo = WetmillsRepository(db)
+    
+    @staticmethod
+    def _format_gps(gps_val: Any) -> str:
+        """Converts PostGIS ST_AsText WKT ('POINT Z (lon lat alt)') to 'lat, lon, alt'."""
+        if not gps_val:
+            return ""
+
+        val_str = str(gps_val).strip()
+        if not val_str:
+            return ""
+
+        if val_str.upper().startswith("POINT"):
+            start = val_str.find("(")
+            end = val_str.rfind(")")
+            if start != -1 and end != -1:
+                parts = val_str[start + 1 : end].strip().split()
+                if len(parts) >= 3:
+                    lon, lat, alt = float(parts[0]), float(parts[1]), float(parts[2])
+                    return f"{lat:.6f}, {lon:.6f}, {alt:.1f}"
+                if len(parts) == 2:
+                    lon, lat = float(parts[0]), float(parts[1])
+                    return f"{lat:.6f}, {lon:.6f}"
+
+        return val_str
 
     async def list_wetmills(
         self,
@@ -52,6 +77,7 @@ class WetmillsService:
             payload = dict(row)
             if not has_ownership:
                 payload["ownership_type"] = None
+            payload["office_gps"] = self._format_gps(payload.get("office_gps")) or None
             items.append(payload)
 
         return PaginatedWetmillsResponse(
@@ -78,13 +104,15 @@ class WetmillsService:
             "Mill Status",
             "Manager Name",
             "Manager Role",
+            "Office GPS Coordinates",
+            "Latest Visit GPS Coordinates",
             "Registered On",
             "Created At",
             "Updated At",
         ]
 
-    @staticmethod
-    def _export_row(row: dict, has_ownership: bool) -> list[str]:
+    @classmethod
+    def _export_row(cls, row: dict, has_ownership: bool) -> list[str]:
         return [
             str(row.get("wet_mill_unique_id") or ""),
             str(row.get("name") or ""),
@@ -95,13 +123,15 @@ class WetmillsService:
             str(row.get("mill_status") or ""),
             str(row.get("manager_name") or ""),
             str(row.get("manager_role") or ""),
+            cls._format_gps(row.get("office_gps")) or "",
+            cls._format_gps(row.get("geo_location")) or "",
             row.get("registration_date").isoformat() if row.get("registration_date") else "",
             row.get("created_at").isoformat() if row.get("created_at") else "",
             row.get("updated_at").isoformat() if row.get("updated_at") else "",
         ]
 
-    @staticmethod
-    def _question_value(question: dict):
+    @classmethod
+    def _question_value(cls, question: dict):
         if question.get("value_text") is not None:
             return question["value_text"]
         if question.get("value_number") is not None:
